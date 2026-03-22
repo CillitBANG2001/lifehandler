@@ -45,6 +45,7 @@ class LocalFolderStructure {
     const legacyRoots = [
       'identity',
       'profession',
+      'professions',
       'residence',
       'wallet',
       'health',
@@ -63,6 +64,13 @@ class LocalFolderStructure {
           // Ignore deletion errors to avoid blocking UI actions.
         }
       }
+    }
+    // Always remove 'residence' (singular) in favor of 'residences'.
+    final residenceDir = Directory('$rootPath/residence');
+    if (await residenceDir.exists()) {
+      try {
+        await residenceDir.delete(recursive: true);
+      } catch (_) {}
     }
   }
 
@@ -97,16 +105,24 @@ class LocalFolderStructure {
         final refs = value.whereType<DocumentReference>().toList();
         final fieldFolder = Directory('$basePath/$folderName');
         await fieldFolder.create(recursive: true);
-        if (refs.isEmpty) {
-          continue;
-        }
+
+        final resolvedRefs = <MapEntry<DocumentReference, String>>[];
+        final validNames = <String>{};
         for (final ref in refs) {
           final name = await _referenceDisplayName(ref);
           final safeName = _sanitizeFolderName(name);
-          final refFolder = Directory('${fieldFolder.path}/$safeName');
+          resolvedRefs.add(MapEntry(ref, safeName));
+          validNames.add(safeName);
+        }
+
+        await _removeStaleSubfolders(fieldFolder.path, validNames);
+
+        for (final entry in resolvedRefs) {
+          final refFolder =
+              Directory('${fieldFolder.path}/${entry.value}');
           await refFolder.create(recursive: true);
           await _processReference(
-            ref: ref,
+            ref: entry.key,
             basePath: refFolder.path,
             visited: visited,
           );
@@ -158,7 +174,8 @@ class LocalFolderStructure {
     final lower = name.toLowerCase();
     return lower.contains('adress') ||
         lower == 'spent_time' ||
-        lower == 'weekly_spent_time';
+        lower == 'weekly_spent_time' ||
+        lower == 'professions';
   }
 
   static String _mappedFieldName(String name) {
@@ -171,6 +188,9 @@ class LocalFolderStructure {
     }
     if (lower == 'expenses') {
       return 'expenses';
+    }
+    if (lower == 'residence') {
+      return 'residences';
     }
     return name;
   }
@@ -197,7 +217,80 @@ class LocalFolderStructure {
     }
   }
 
+  static Future<void> _removeStaleSubfolders(
+    String parentPath,
+    Set<String> validNames,
+  ) async {
+    final parentDir = Directory(parentPath);
+    if (!await parentDir.exists()) return;
+    await for (final entity in parentDir.list()) {
+      if (entity is Directory) {
+        final dirName =
+            entity.path.replaceAll('\\', '/').split('/').last;
+        if (!validNames.contains(dirName)) {
+          try {
+            await entity.delete(recursive: true);
+          } catch (_) {}
+        }
+      }
+    }
+  }
+
   static String _sanitizeFolderName(String name) {
     return name.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_').trim();
+  }
+
+  /// Returns a map of folder relative path (e.g. "activities/Swimming",
+  /// "residences/My Apartment/Electricity") to icon codePoint for activities
+  /// and residence services that have custom icons set.
+  static Future<Map<String, int>> getFolderIconCodePoints({
+    required DocumentReference userRef,
+    required String rootPath,
+  }) async {
+    final map = <String, int>{};
+    final snapshot = await userRef.get();
+    final data = snapshot.data() as Map<String, dynamic>? ?? {};
+
+    // Activities
+    final activityRefs =
+        (data['activities'] as List?)?.whereType<DocumentReference>().toList() ??
+            [];
+    for (final ref in activityRefs) {
+      final actSnapshot = await ref.get();
+      final actData = actSnapshot.data() as Map<String, dynamic>? ?? {};
+      final iconCodePoint = actData['activity_icon'] as int?;
+      if (iconCodePoint == null) continue;
+      final name = _firstNamedField(actData);
+      if (name.isEmpty) continue;
+      final safeName = _sanitizeFolderName(name);
+      map['activities/$safeName'] = iconCodePoint;
+    }
+
+    // Residences with services (RecurringTransactionRecord has icon_code_point)
+    final residenceRefs =
+        (data['residences'] as List?)?.whereType<DocumentReference>().toList() ??
+            [];
+    for (final ref in residenceRefs) {
+      final resSnapshot = await ref.get();
+      final resData = resSnapshot.data() as Map<String, dynamic>? ?? {};
+      final residenceName = _firstNamedField(resData);
+      final safeResidence = _sanitizeFolderName(
+          residenceName.isNotEmpty ? residenceName : ref.id);
+
+      final serviceRefs =
+          (resData['services'] as List?)?.whereType<DocumentReference>().toList() ??
+              [];
+      for (final sref in serviceRefs) {
+        final srvSnapshot = await sref.get();
+        final srvData = srvSnapshot.data() as Map<String, dynamic>? ?? {};
+        final iconCodePoint = srvData['icon_code_point'] as int?;
+        if (iconCodePoint == null) continue;
+        final serviceName = _firstNamedField(srvData);
+        if (serviceName.isEmpty) continue;
+        final safeService = _sanitizeFolderName(serviceName);
+        map['residences/$safeResidence/$safeService'] = iconCodePoint;
+      }
+    }
+    return map;
   }
 }
